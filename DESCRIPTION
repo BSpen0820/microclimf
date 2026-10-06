@@ -1,7 +1,7 @@
 Package: microclimfPara
 Type: Package
 Title: microclimfPara: Fast above, below or within canopy gridded microclimate modeling with parallelization, based on work of Maclean 2026 'microclimf' 
-Version: 2.1.0
+Version: 2.1.1
 Authors@R: c(
     person("Bryan", "Spencer", email = "bspencer@uidaho.edu", role = c("ctb", "cre")))
 Maintainer: B. D. Spencer <bspencer@uidaho.edu>
