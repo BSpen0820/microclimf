@@ -575,7 +575,10 @@ std::vector<double> maCpp(std::vector<double> x, int n) {
     for (int i = 0; i < m; ++i) {
         double sum = 0.0;
         for (int j = 0; j < n; ++j) {
-            sum += x[(i - j + m) % m];
+            // circular window; the double modulo keeps the index in [0, m) when the window is longer
+            // than the series (n > m) - (i - j + m) is then negative and % would give a negative index
+            // (out-of-bounds read). Identical to the previous index whenever n <= m.
+            sum += x[((i - j) % m + m) % m];
         }
         y[i] = sum / n;
     }
@@ -905,6 +908,7 @@ DataFrame weatherhgtCpp(DataFrame obstime, DataFrame climdata, double zin, doubl
     // Extract things needed from list
     std::vector<double> psih = Rcpp::as<std::vector<double>>(bigleafp["psih"]);
     std::vector<double> Tc = Rcpp::as<std::vector<double>>(bigleafp["Tc"]);
+    std::vector<double> OLm = Rcpp::as<std::vector<double>>(bigleafp["OL"]);
     // Define variables
     std::vector<double> Tz(tc.size());
     std::vector<double> Rh(tc.size());
@@ -914,7 +918,29 @@ DataFrame weatherhgtCpp(DataFrame obstime, DataFrame climdata, double zin, doubl
     for (size_t i = 0; i < tc.size(); ++i) {
         double zm = roughlengthCpp(0.12, 1, d, psih[i]);
         double zh = 0.2 * zm;
-        double lnr = std::log((zout - d) / zh) / std::log((zin - d) / zh);
+        double num = std::log((zout - d) / zh);
+        double den = std::log((zin - d) / zh);
+        // Stability (diabatic) correction for unstable hours (surface warmer than air), using the
+        // Obukhov length from the reference point model and the same functions/limits as the grid
+        // model's downward profile (TVabove/TVaboveground), so the up- and down-adjustments are
+        // consistent. Stable/neutral hours keep the neutral profile.
+        double psim_o = 0.0, psim_i = 0.0;
+        bool unst = (Tc[i] > tc[i]) && std::isfinite(OLm[i]) && OLm[i] < 0.0;
+        if (unst) {
+            double Lo = OLm[i];
+            double ph_o = dpsihCpp(zh / Lo) - dpsihCpp((zout - d) / Lo);
+            double ph_i = dpsihCpp(zh / Lo) - dpsihCpp((zin - d) / Lo);
+            if (ph_o < -0.9 * num) ph_o = -0.9 * num;
+            if (ph_i < -0.9 * den) ph_i = -0.9 * den;
+            num += ph_o;
+            den += ph_i;
+            psim_o = dpsimCpp(zm / Lo) - dpsimCpp((zout - d) / Lo);
+            psim_i = dpsimCpp(zm / Lo) - dpsimCpp((uzin - d) / Lo);
+            double lm_o = std::log((zout - d) / zm), lm_i = std::log((uzin - d) / zm);
+            if (psim_o < -0.9 * lm_o) psim_o = -0.9 * lm_o;
+            if (psim_i < -0.9 * lm_i) psim_i = -0.9 * lm_i;
+        }
+        double lnr = num / den;
         // Temperature
         Tz[i] = (Tc[i] - tc[i]) * (1 - lnr) + tc[i];
         // Humidity
@@ -927,7 +953,7 @@ DataFrame weatherhgtCpp(DataFrame obstime, DataFrame climdata, double zin, doubl
         if (Rh[i] < 0.25 * rh[i]) Rh[i] = 0.25 * rh[i];
         if (Rh[i] > 100.0) Rh[i] = 100.0;
         // Wind speed
-        double lnru = std::log((zout - d) / zm) / std::log((uzin - d) / zm);
+        double lnru = (std::log((zout - d) / zm) + psim_o) / (std::log((uzin - d) / zm) + psim_i);
         Uz[i] = ws[i] * lnru;
     }
     // Clone climdata to stop original input being over-written in R
@@ -1334,13 +1360,25 @@ soilmodel soiltemp_hrCpp(double tc, double es, double ea, double pk, double rada
     return out;
 }
 // Calculate temperature and vapour pressure above canopy
-abovecanstruct TVabove(double reqhgt, double zref, double h, double d, double zm, double T0, double tc, double ea, double surfwet)
+abovecanstruct TVabove(double reqhgt, double zref, double h, double d, double zm, double T0, double tc, double ea, double surfwet, double Lobu)
 {
     double zh = 0.2 * zm;
     double estl = satvapCpp(T0);
     abovecanstruct out;
     if (reqhgt > (d + zh)) {
-        double lnr = log((reqhgt - d) / zh) / log((zref - d) / zh);
+        double num = log((reqhgt - d) / zh);
+        double den = log((zref - d) / zh);
+        // Diabatic (stability) correction to the temperature profile, same form and
+        // limits as the point model (BigLeafCpp). Lobu = NaN means neutral.
+        if (!std::isnan(Lobu)) {
+            double psit = dpsihCpp(zh / Lobu) - dpsihCpp((reqhgt - d) / Lobu);
+            double psir = dpsihCpp(zh / Lobu) - dpsihCpp((zref - d) / Lobu);
+            if (psit < -0.9 * num) psit = -0.9 * num;
+            if (psir < -0.9 * den) psir = -0.9 * den;
+            num += psit;
+            den += psir;
+        }
+        double lnr = num / den;
         out.Tz = tc + (T0 - tc) * (1 - lnr);
         out.ez = ea + (estl - ea) * surfwet * (1 - lnr);
     }
@@ -1418,7 +1456,7 @@ double rhcanopy(double uf, double h, double d, double z)
     return rHa;
 }
 double TVbelow(double zref, double z, double d, double h, double pai, double uf,
-    double leafden, double Flux, double Fluxz, double SH, double SG, double mxnear)
+    double leafden, double Flux, double Fluxz, double SH, double SG, double mxnear, double Ssrc)
 {
     // Calculate thermal diffusivities
     double Rc = rhcanopy(uf, h, d, h);
@@ -1429,6 +1467,11 @@ double TVbelow(double zref, double z, double d, double h, double pai, double uf,
     Kh = Kh / (h - z);
     // Calculate canopy source concentration
     double SC = SH + Flux / Kc;
+    if (!std::isnan(Ssrc)) {
+        double lo = std::min(SH, Ssrc), hi = std::max(SH, Ssrc);
+        if (SC > hi) SC = hi;
+        if (SC < lo) SC = lo;
+    }
     // Calculate far-field source concentration
     double farg = (Kg * SG + Kh * SH + Kc * SC) / (Kg + Kh + Kc);
     // Near-field term removed (set to zero) -- the empirical
@@ -1451,19 +1494,71 @@ abovemodel TVaboveground(double reqhgt, double zref, double tc, double pk, doubl
     double plf = 0.8753 - 1.7126 * std::log(eT);
     double gwet = 1.0 / (1.0 + std::exp(-plf));
     double surfwet = (soilm - Smin) / (Smax - Smin);
+    if (surfwet < 0.0) surfwet = 0.0;
+    if (surfwet > 1.0) surfwet = 1.0;
     if (surfwet > gwet) gwet = surfwet;
     // Calculate vapour conductivity
-    kstruct kp = cankCpp(rvars.zend, vegx, std::cos(rvars.zend * torad));
+    kstruct kp = cankCpp(rvars.zend * torad, vegx, std::cos(rvars.zend * torad));
     double gS = canopycondCpp(Rsw, Rdif, kp.k, tir.omp, soilm, gsmax, pai, Smax, psi_e, soilb, stomp);
-    double gV = 0.0;
-    if (gS > 0.0) gV = 1.0 / (1.0 / wvars.gHa + 1 / gS);
-    // Calculate canopy temperature
     double Rabs = rvars.radCsw + rvars.radClw;
-    penmonstruct pm = PenmanMonteith2Cpp(Rabs, wvars.gHa, gV, tc, mxtc, pk, ea, es, Gvars.G, surfwet, tdew);
+    // ** Stability-corrected canopy-level exchange (unstable, H > 0 only) **
+    // The grid wind model (windCpp) is neutral (psi_h = 0) whereas the point model iterates
+    // Obukhov length. Here, per cell-hour, the sensible heat flux from the canopy energy balance
+    // sets L, the diabatic corrections (same functions and limits as BigLeafCpp) update uf and gHa,
+    // and a free-convection velocity (Beljaars 1995; CLM5 eq 2.5.28-29: beta = 1, zi = 1000 m) is
+    // added in quadrature to the effective wind so that uf cannot collapse at low wind.
+    // Stable/neutral hours keep the original neutral uf and gHa.
+    const double uf0 = wvars.uf, gHa0 = wvars.gHa;
+    const double dd = tiw.d, zmm = tiw.zm;
+    const double ln1 = std::log((zref - dd) / zmm);
+    const double ln2 = std::log((zref - dd) / (0.2 * zmm));
+    const double ue0 = uf0 * ln1 / ka; // neutral effective reference wind (u2 * umu * ws)
+    double Lobu = std::nan("");
+    double psim = 0.0, psih = 0.0;
+    double Hprev = 0.0;
+    double gV = 0.0;
+    penmonstruct pm;
+    for (int it = 0; it < 6; ++it) {
+        gV = 0.0;
+        if (gS > 0.0) gV = 1.0 / (1.0 / wvars.gHa + 1 / gS);
+        pm = PenmanMonteith2Cpp(Rabs, wvars.gHa, gV, tc, mxtc, pk, ea, es, Gvars.G, surfwet, tdew);
+        double Hn = (it == 0) ? pm.H : 0.5 * pm.H + 0.5 * Hprev;
+        Hprev = Hn;
+        if (Hn > 0.1 && ln1 > 0.0) {
+            double Tk = tc + 273.15;
+            const double zi_fc = 1000.0; // free-convection depth (m), CLM5 value
+            double wst = std::cbrt((9.81 / Tk) * (Hn / 1200.0) * zi_fc); // convective velocity scale
+            double ue = std::sqrt(ue0 * ue0 + wst * wst);
+            double ufn = (ka * ue) / (ln1 + psim);
+            if (ufn < 0.001) ufn = 0.001;
+            double ufc = 0.5 * ufn + 0.5 * wvars.uf;
+            Lobu = (43.0 * 29.3 * std::pow(ufc, 3.0) * Tk) / (-0.4 * 9.81 * Hn);
+            psim = dpsimCpp(zmm / Lobu) - dpsimCpp((zref - dd) / Lobu);
+            psih = dpsihCpp((0.2 * zmm) / Lobu) - dpsihCpp((zref - dd) / Lobu);
+            if (psim < -0.9 * ln1) psim = -0.9 * ln1;
+            if (psih < -0.9 * ln2) psih = -0.9 * ln2;
+            wvars.uf = ufc;
+            double gn = gturbCpp(ufc, dd, zmm, zref, 43, psih, 0.0001);
+            wvars.gHa = 0.5 * gn + 0.5 * wvars.gHa;
+        }
+        else {
+            wvars.uf = uf0;
+            wvars.gHa = gHa0;
+            psim = 0.0;
+            psih = 0.0;
+            Lobu = std::nan("");
+        }
+    }
+    // in-canopy wind scales with friction velocity
+    if (uf0 > 0.0) wvars.uz = wvars.uz * (wvars.uf / uf0);
+    // Calculate canopy temperature with the converged exchange
+    gV = 0.0;
+    if (gS > 0.0) gV = 1.0 / (1.0 / wvars.gHa + 1 / gS);
+    pm = PenmanMonteith2Cpp(Rabs, wvars.gHa, gV, tc, mxtc, pk, ea, es, Gvars.G, surfwet, tdew);
     double Tcan = pm.Ts;
     double ez = 0;
     if (reqhgt >= hgt) {
-        abovecanstruct tv = TVabove(reqhgt, zref, hgt, tiw.d, tiw.zm, Tcan, tc, ea, surfwet);
+        abovecanstruct tv = TVabove(reqhgt, zref, hgt, tiw.d, tiw.zm, Tcan, tc, ea, surfwet, Lobu);
         out.Tz = tv.Tz;
         out.tleaf = Tcan;
         out.lwup = 0.97 * sb * radem(Tcan);
@@ -1477,18 +1572,18 @@ abovemodel TVaboveground(double reqhgt, double zref, double tc, double pk, doubl
         // Calculate temperature below canopy
         double Flux = pm.H * (1.0 - std::exp(-pai));
         double Fluxz = tvl.H;
-        abovecanstruct tv = TVabove(hgt, zref, hgt, tiw.d, tiw.zm, Tcan, tc, ea, surfwet);
+        abovecanstruct tv = TVabove(hgt, zref, hgt, tiw.d, tiw.zm, Tcan, tc, ea, surfwet, Lobu);
         double SH = tv.Tz * 29.3 * 43.0;
         double SG = Gvars.Tg * 29.3 * 43.0;
         double mxnear = std::abs(out.tleaf - tv.Tz) * 29.3 * 43.0;
-        out.Tz = TVbelow(zref, reqhgt, tiw.d, hgt, pai, wvars.uf, leafden, Flux, Fluxz, SH, SG, mxnear) / (29.3 * 43.0);
+        out.Tz = TVbelow(zref, reqhgt, tiw.d, hgt, pai, wvars.uf, leafden, Flux, Fluxz, SH, SG, mxnear, Tcan * 29.3 * 43.0) / (29.3 * 43.0);
         // Calculate humidity below canopy
         Flux = pm.L * (1.0 - std::exp(-pai));
         Fluxz = tvl.L;
         SH = tv.ez * pm.mu;
         SG = satvapCpp(Gvars.Tg) * gwet * pm.mu;
         mxnear = std::abs(satvapCpp(out.tleaf) - tv.ez) * pm.mu;
-        ez = TVbelow(zref, reqhgt, tiw.d, hgt, pai, wvars.uf, leafden, Flux, Fluxz, SH, SG, mxnear) / pm.mu;
+        ez = TVbelow(zref, reqhgt, tiw.d, hgt, pai, wvars.uf, leafden, Flux, Fluxz, SH, SG, mxnear, std::nan("")) / pm.mu;
         out.lwdn = tvl.lwdn;
         out.lwup = tvl.lwup;
     }
@@ -4943,7 +5038,7 @@ snowmicro snowabovepoint(double reqhgt, double zref, double tc, double relhum, d
         double SH = tv.Tz * 29.3 * 43.0;
         double SG = snowp.snowtempg * 29.3 * 43.0;
         double mxnear = std::abs(out.tleaf - tv.Tz) * 29.3 * 43.0;
-        out.Tz = TVbelow(zref, reqhgt, tiw.d, hgts, pais, wind.uf, leafden, Flux, Fluxz, SH, SG, mxnear) / (29.3 * 43);
+        out.Tz = TVbelow(zref, reqhgt, tiw.d, hgts, pais, wind.uf, leafden, Flux, Fluxz, SH, SG, mxnear, std::nan("")) / (29.3 * 43);
         // Calculative vapour pressure below canopy
         double la;
         if (tc < 0) {
@@ -4960,7 +5055,7 @@ snowmicro snowabovepoint(double reqhgt, double zref, double tc, double relhum, d
         SH = tv.ez * mu;
         SG = satvapCpp(snowp.snowtempg) * mu;
         mxnear = std::abs(satvapCpp(out.tleaf) - tv.ez) * mu;
-        ez = TVbelow(zref, reqhgt, tiw.d, hgts, pais, wind.uf, leafden, Flux, Fluxz, SH, SG, mxnear) / mu;
+        ez = TVbelow(zref, reqhgt, tiw.d, hgts, pais, wind.uf, leafden, Flux, Fluxz, SH, SG, mxnear, std::nan("")) / mu;
         out.Rbdown = rad.Rbdown;
         out.Rddown = rad.Rddown;
         out.Rdup = rad.Rdup;

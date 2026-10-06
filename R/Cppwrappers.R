@@ -101,7 +101,7 @@ runpointmodel<-function(weather, reqhgt = 0.05, dtm, vegp, soilc, runchecks = TR
     tst<-1
     ctr<-0
     while (tst > 0) {
-      weather2<-weatherhgtCpp(obstime,weather,zref,zout,zout,ll$lat,ll$long)
+      weather2<-weatherhgtCpp(obstime,weather,zref,zref,zout,ll$lat,ll$long)
       tt<-mean(weather2$temp)
       if (is.na(tt) == FALSE) tst<-0
       ctr<-ctr+1

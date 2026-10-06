@@ -7,6 +7,7 @@
 #include "microclimfheaders.h"
 #include <iostream>
 #include <cmath>
+#include <limits>
 #include <vector>
 #include <algorithm>
 #include <string>
@@ -112,7 +113,8 @@ windmodel windCpp(double reqhgt, double zref, double h, double pai,
 
 // Above-ground temperature
 abovecanstruct TVabove(double reqhgt, double zref, double h, double d, double zm,
-                       double T0, double tc, double ea, double surfwet = 1.0);
+                       double T0, double tc, double ea, double surfwet = 1.0,
+                       double Lobu = std::numeric_limits<double>::quiet_NaN());
 leaftempstruct leaftemp(double Tcan, double Tg, double tc, double mxtc, double pk,
                         double ea, double es, double uz, double tdew, double surfwet,
                         double radLsw, double Rddown, double Rbdown, double Rlw,
@@ -122,7 +124,7 @@ leaftempstruct leaftemp(double Tcan, double Tg, double tc, double mxtc, double p
 double rhcanopy(double uf, double h, double d, double z);
 double TVbelow(double zref, double z, double d, double h, double pai, double uf,
                double leafden, double Flux, double Fluxz, double SH, double SG,
-               double mxnear);
+               double mxnear, double Ssrc);
 abovemodel TVaboveground(double reqhgt, double zref, double tc, double pk, double ea,
                          double es, double tdew, double Rsw, double Rdif, double Rlw,
                          double soilm, double hgt, double pai, double paia, double vegx,
